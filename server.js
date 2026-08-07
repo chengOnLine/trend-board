@@ -1,0 +1,856 @@
+import express from 'express';
+import cors from 'cors';
+import * as cheerio from 'cheerio';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { execFile, exec } from 'child_process';
+import { promisify } from 'util';
+import https from 'https';
+import http from 'http';
+
+const execFileAsync = promisify(execFile);
+const execAsync = promisify(exec);
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const PORT = process.env.PORT || 3000;
+const GITHUB_TOKEN = process.env.GITHUB_TOKEN || '';
+
+app.use(cors());
+app.use(express.static(path.join(__dirname, 'public')));
+
+// --- In-memory cache ---
+const cache = new Map();
+const TTL = { trending: 600000, repo: 1800000, starHistory: 3600000 };
+
+function getCache(key) {
+  const item = cache.get(key);
+  if (item && Date.now() - item.ts < item.ttl) return item.data;
+  if (item) cache.delete(key);
+  return null;
+}
+
+function getCacheTs(key) {
+  const item = cache.get(key);
+  return item ? item.ts : null;
+}
+
+function setCache(key, data, ttl) {
+  cache.set(key, { data, ts: Date.now(), ttl });
+}
+
+// --- Fetch helpers ---
+
+// --- Robust fetch with retries and timeout ---
+
+async function fetchWithRetry(url, options = {}, { retries = 3, timeout = 30000, label = 'fetch' } = {}) {
+  let lastError;
+  for (let i = 0; i < retries; i++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+    try {
+      const response = await fetch(url, { ...options, signal: controller.signal });
+      clearTimeout(timer);
+      return response;
+    } catch (err) {
+      clearTimeout(timer);
+      lastError = err;
+      const isLast = i === retries - 1;
+      console.error(`[${label}] attempt ${i + 1}/${retries} failed:`, err.message, err.cause ? `(cause: ${err.cause})` : '');
+      if (!isLast) {
+        const delay = 1000 * Math.pow(2, i); // exponential backoff: 1s, 2s, 4s
+        console.log(`[${label}] retrying in ${delay}ms...`);
+        await new Promise(r => setTimeout(r, delay));
+      }
+    }
+  }
+  throw lastError;
+}
+
+async function curlFetch(url, label = 'curl') {
+  try {
+    const { stdout } = await execFileAsync('curl', [
+      '-s', '-L', '--max-time', '60',
+      '-A', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      '-H', 'Accept: text/html,application/xhtml+xml',
+      '-H', 'Accept-Language: en-US,en;q=0.5',
+      url,
+    ], { maxBuffer: 10 * 1024 * 1024 });
+    console.log(`[${label}] curl fallback succeeded, length=${stdout.length}`);
+    return stdout;
+  } catch (err) {
+    console.error(`[${label}] curl fallback failed:`, err.message);
+    throw err;
+  }
+}
+
+async function fetchTrendingHTML(since, language, isDevelopers) {
+  const devPath = isDevelopers ? 'developers/' : '';
+  const langPath = language || '';
+  let url = `https://github.com/trending/${devPath}${langPath}`;
+  const params = new URLSearchParams();
+  if (since) params.set('since', since);
+  if (params.toString()) url += '?' + params.toString();
+
+  // Try Node.js fetch first
+  try {
+    const response = await fetchWithRetry(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept': 'text/html,application/xhtml+xml',
+        'Accept-Language': 'en-US,en;q=0.5',
+      },
+    }, { retries: 2, timeout: 30000, label: isDevelopers ? 'github-devs' : 'github-repos' });
+
+    if (!response.ok) throw new Error(`GitHub returned HTTP ${response.status}`);
+    return response.text();
+  } catch (err) {
+    // Fallback to curl (more reliable in this network environment)
+    console.log(`[${isDevelopers ? 'github-devs' : 'github-repos'}] falling back to curl`);
+    return curlFetch(url, isDevelopers ? 'github-devs-curl' : 'github-repos-curl');
+  }
+}
+
+async function githubAPI(endpoint) {
+  const url = `https://api.github.com${endpoint}`;
+  const headers = { 'Accept': 'application/vnd.github+json' };
+  if (GITHUB_TOKEN) headers['Authorization'] = `Bearer ${GITHUB_TOKEN}`;
+
+  // Try Node.js fetch first
+  try {
+    const response = await fetchWithRetry(url, { headers }, { retries: 2, timeout: 20000, label: 'github-api' });
+    if (response.status === 403) {
+      const remaining = response.headers.get('x-ratelimit-remaining');
+      if (remaining === '0') throw new Error('GitHub API rate limit exceeded. Set GITHUB_TOKEN for higher limits.');
+    }
+    if (!response.ok) throw new Error(`GitHub API error: ${response.status}`);
+    return response.json();
+  } catch (err) {
+    // Fallback to curl
+    console.log('[github-api] falling back to curl');
+    const headerArgs = ['-H', `Accept: ${headers['Accept']}`];
+    if (headers['Authorization']) headerArgs.push('-H', `Authorization: ${headers['Authorization']}`);
+    const { stdout } = await execFileAsync('curl', [
+      '-s', '-L', '--max-time', '60',
+      '-A', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      ...headerArgs,
+      url,
+    ], { maxBuffer: 5 * 1024 * 1024 });
+    return JSON.parse(stdout);
+  }
+}
+
+// --- Parsers ---
+
+function parseRepos(html) {
+  const $ = cheerio.load(html);
+  const repos = [];
+  $('article.Box-row').each((i, el) => {
+    const $el = $(el);
+    if ($el.hasClass('d-flex')) return; // skip developer articles
+
+    const h2 = $el.find('h2 a').first();
+    const href = h2.attr('href') || '';
+    const parts = href.replace(/^\//, '').split('/');
+    const owner = parts[0];
+    const repo = parts[1];
+    if (!owner || !repo) return;
+
+    const description = $el.find('p.col-9').text().trim();
+    const language = $el.find('[itemprop="programmingLanguage"]').text().trim();
+    const starsText = $el.find('a[href*="/stargazers"]').text().trim();
+    const stars = parseInt(starsText.replace(/,/g, '')) || 0;
+    const forksText = $el.find('a[href*="/forks"]').text().trim();
+    const forks = parseInt(forksText.replace(/,/g, '')) || 0;
+    const gainedText = $el.find('.float-sm-right').text().trim();
+    const starsGained = parseInt(gainedText.replace(/[^0-9]/g, '')) || 0;
+
+    const avatars = [];
+    $el.find('img.avatar-user').each((j, img) => {
+      const a = $(img).attr('alt') || '';
+      if (a) avatars.push(a.replace('@', ''));
+    });
+
+    repos.push({
+      rank: repos.length + 1,
+      owner, repo,
+      name: `${owner}/${repo}`,
+      description, language,
+      stars, forks, starsGained,
+      contributors: avatars,
+      url: `https://github.com/${owner}/${repo}`,
+    });
+  });
+  return repos;
+}
+
+function parseDevelopers(html) {
+  const $ = cheerio.load(html);
+  const devs = [];
+  $('article.Box-row.d-flex').each((i, el) => {
+    const $el = $(el);
+    const avatarImg = $el.find('img.avatar-user');
+    const avatar = avatarImg.attr('src') || '';
+    const nameLink = $el.find('h1.h3 a').first();
+    const displayName = nameLink.text().trim();
+    const href = nameLink.attr('href') || '';
+    const username = href.replace(/^\//, '');
+
+    const repoLink = $el.find('h1.h4 a').first();
+    const repoHref = repoLink.attr('href') || '';
+    const rp = repoHref.replace(/^\//, '').split('/');
+    const repoDesc = $el.find('.f6.color-fg-muted.mt-1').last().text().trim();
+
+    devs.push({
+      rank: devs.length + 1,
+      displayName, username, avatar,
+      url: `https://github.com/${username}`,
+      popularRepo: rp[1] || '',
+      popularRepoOwner: rp[0] || '',
+      popularRepoUrl: repoHref ? `https://github.com${repoHref}` : '',
+      popularRepoDesc: repoDesc,
+    });
+  });
+  return devs;
+}
+
+// --- Routes ---
+
+app.get('/api/trending/repos', async (req, res) => {
+  try {
+    const { since = 'daily', language = '' } = req.query;
+    const refresh = req.query.refresh === 'true';
+    const cacheKey = `repos:${since}:${language}`;
+    if (!refresh) {
+      const cached = getCache(cacheKey);
+      if (cached) return res.json({ data: cached, cached: true, lastUpdate: getCacheTs(cacheKey) });
+    }
+
+    const html = await fetchTrendingHTML(since, language, false);
+    const repos = parseRepos(html);
+    setCache(cacheKey, repos, TTL.trending);
+    res.json({ data: repos, lastUpdate: Date.now() });
+  } catch (err) {
+    console.error('[repos]', err.message, err.stack);
+    res.status(500).json({ error: err.name === 'AbortError' ? 'Request to GitHub timed out, please retry' : err.message });
+  }
+});
+
+app.get('/api/trending/developers', async (req, res) => {
+  try {
+    const { since = 'daily', language = '' } = req.query;
+    const refresh = req.query.refresh === 'true';
+    const cacheKey = `devs:${since}:${language}`;
+    if (!refresh) {
+      const cached = getCache(cacheKey);
+      if (cached) return res.json({ data: cached, cached: true, lastUpdate: getCacheTs(cacheKey) });
+    }
+
+    const html = await fetchTrendingHTML(since, language, true);
+    const devs = parseDevelopers(html);
+    setCache(cacheKey, devs, TTL.trending);
+    res.json({ data: devs, lastUpdate: Date.now() });
+  } catch (err) {
+    console.error('[developers]', err.message, err.stack);
+    res.status(500).json({ error: err.name === 'AbortError' ? 'Request to GitHub timed out, please retry' : err.message });
+  }
+});
+
+app.get('/api/languages', (req, res) => {
+  res.json({
+    data: [
+      { value: '', label: 'All languages' },
+      { value: 'javascript', label: 'JavaScript' },
+      { value: 'typescript', label: 'TypeScript' },
+      { value: 'python', label: 'Python' },
+      { value: 'java', label: 'Java' },
+      { value: 'go', label: 'Go' },
+      { value: 'rust', label: 'Rust' },
+      { value: 'c', label: 'C' },
+      { value: 'cpp', label: 'C++' },
+      { value: 'csharp', label: 'C#' },
+      { value: 'ruby', label: 'Ruby' },
+      { value: 'php', label: 'PHP' },
+      { value: 'swift', label: 'Swift' },
+      { value: 'kotlin', label: 'Kotlin' },
+      { value: 'dart', label: 'Dart' },
+      { value: 'scala', label: 'Scala' },
+      { value: 'shell', label: 'Shell' },
+      { value: 'html', label: 'HTML' },
+      { value: 'css', label: 'CSS' },
+      { value: 'vue', label: 'Vue' },
+      { value: 'lua', label: 'Lua' },
+      { value: 'julia', label: 'Julia' },
+      { value: 'elixir', label: 'Elixir' },
+      { value: 'zig', label: 'Zig' },
+      { value: 'r', label: 'R' },
+      { value: 'dart', label: 'Dart' },
+      { value: 'jupyter-notebook', label: 'Jupyter Notebook' },
+      { value: 'dockerfile', label: 'Dockerfile' },
+      { value: 'makefile', label: 'Makefile' },
+    ]
+  });
+});
+
+app.get('/api/repo/:owner/:repo', async (req, res) => {
+  try {
+    const { owner, repo } = req.params;
+    const cacheKey = `repo:${owner}:${repo}`;
+    const cached = getCache(cacheKey);
+    if (cached) return res.json({ data: cached, cached: true });
+
+    const d = await githubAPI(`/repos/${owner}/${repo}`);
+    const daysSincePush = Math.max(0, Math.floor((Date.now() - new Date(d.pushed_at).getTime()) / 86400000));
+    const activityScore = Math.min(100, Math.round(
+      100 / (1 + daysSincePush * 0.08) +
+      Math.min(30, d.stargazers_count / 500) +
+      Math.min(20, d.forks_count / 50) +
+      (d.open_issues_count > 0 ? 10 : 0)
+    ));
+
+    const result = {
+      name: d.name,
+      fullName: d.full_name,
+      description: d.description,
+      stars: d.stargazers_count,
+      forks: d.forks_count,
+      watchers: d.subscribers_count,
+      openIssues: d.open_issues_count,
+      language: d.language,
+      license: d.license?.spdx_id || null,
+      topics: d.topics || [],
+      createdAt: d.created_at,
+      updatedAt: d.updated_at,
+      pushedAt: d.pushed_at,
+      homepage: d.homepage,
+      url: d.html_url,
+      size: d.size,
+      defaultBranch: d.default_branch,
+      daysSincePush,
+      activityScore,
+    };
+
+    setCache(cacheKey, result, TTL.repo);
+    res.json({ data: result });
+  } catch (err) {
+    console.error('[repo]', err.message, err.stack);
+    res.status(500).json({ error: err.name === 'AbortError' ? 'Request to GitHub timed out, please retry' : err.message });
+  }
+});
+
+app.get('/api/repo/:owner/:repo/star-history', async (req, res) => {
+  try {
+    const { owner, repo } = req.params;
+    const cacheKey = `stars:${owner}:${repo}`;
+    const cached = getCache(cacheKey);
+    if (cached) return res.json({ data: cached, cached: true });
+
+    // Try star-history.com API
+    try {
+      const response = await fetchWithRetry(
+        `https://star-history.com/api/star-history-api?repo=${owner}/${repo}`,
+        { headers: { 'Accept': 'application/json' } },
+        { retries: 2, timeout: 15000, label: 'star-history' }
+      );
+      if (response.ok) {
+        const text = await response.text();
+        try {
+          const data = JSON.parse(text);
+          if (Array.isArray(data) && data.length > 0) {
+            setCache(cacheKey, data, TTL.starHistory);
+            return res.json({ data });
+          }
+        } catch { /* fall through */ }
+      }
+    } catch (e) {
+      console.error('[star-history] API failed:', e.message);
+    }
+
+    // Fallback: current count from GitHub API
+    try {
+      const repoData = await githubAPI(`/repos/${owner}/${repo}`);
+      const fallback = [{ date: new Date().toISOString().split('T')[0], starNum: repoData.stargazers_count }];
+      setCache(cacheKey, fallback, TTL.starHistory);
+      return res.json({ data: fallback, note: 'Showing current star count only (full history unavailable)' });
+    } catch {
+      res.json({ data: [], error: 'Star history unavailable' });
+    }
+  } catch (err) {
+    console.error('[star-history]', err.message);
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// =====================
+// Chinese Platform Hot Lists
+// =====================
+
+const PLATFORMS = [
+  { id: 'weibo', title: '微博', subtitle: '热搜榜', color: '#e6162d' },
+  { id: 'zhihu', title: '知乎', subtitle: '热榜', color: '#0084ff' },
+  { id: 'bilibili', title: '哔哩哔哩', subtitle: '热门', color: '#fb7299' },
+  { id: 'baidu', title: '百度', subtitle: '热搜', color: '#306cff' },
+  { id: 'toutiao', title: '今日头条', subtitle: '热榜', color: '#ff5722' },
+  { id: 'douyin', title: '抖音', subtitle: '热榜', color: '#161823' },
+  { id: 'juejin', title: '稀土掘金', subtitle: '文章榜', color: '#1e80ff' },
+  { id: 'ithome', title: 'IT之家', subtitle: '热榜', color: '#d9262c' },
+  { id: 'sspai', title: '少数派', subtitle: '热榜', color: '#d33a31' },
+  { id: '36kr', title: '36氪', subtitle: '热榜', color: '#4285f4' },
+  { id: 'huxiu', title: '虎嗅', subtitle: '24小时', color: '#ff6236' },
+  { id: 'thepaper', title: '澎湃新闻', subtitle: '热榜', color: '#ea413c' },
+];
+
+const TTL_HOT = 300000; // 5 min cache for hot lists
+
+// --- Direct curl JSON fetcher (bypasses Node.js fetch entirely) ---
+async function curlJSON(url, headers = {}, label = 'curl-json') {
+  const hasUA = Object.keys(headers).some(k => k.toLowerCase() === 'user-agent');
+  const headerArgs = [];
+  for (const [k, v] of Object.entries(headers)) {
+    headerArgs.push('-H', `${k}: ${v}`);
+  }
+  const curlArgs = [
+    '-s', '-L', '--max-time', '60',
+    '-H', 'Accept: application/json, text/plain, */*',
+    '-H', 'Accept-Language: zh-CN,zh;q=0.9,en;q=0.5',
+  ];
+  if (!hasUA) {
+    curlArgs.push('-A', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36');
+  }
+  curlArgs.push(...headerArgs, url);
+  const { stdout } = await execFileAsync('curl', curlArgs, { maxBuffer: 10 * 1024 * 1024 });
+  return JSON.parse(stdout);
+}
+
+// --- Generic JSON fetcher with curl fallback ---
+async function fetchJSON(url, headers = {}, label = 'fetch-json') {
+  try {
+    const response = await fetchWithRetry(url, { headers }, { retries: 2, timeout: 20000, label });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return await response.json();
+  } catch (err) {
+    console.log(`[${label}] falling back to curl`);
+    return curlJSON(url, headers, label);
+  }
+}
+
+// --- Generic HTML fetcher with curl fallback ---
+async function fetchHTML(url, headers = {}, label = 'fetch-html') {
+  try {
+    const response = await fetchWithRetry(url, { headers }, { retries: 2, timeout: 20000, label });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return await response.text();
+  } catch (err) {
+    console.log(`[${label}] falling back to curl`);
+    const headerArgs = [];
+    for (const [k, v] of Object.entries(headers)) {
+      headerArgs.push('-H', `${k}: ${v}`);
+    }
+    const { stdout } = await execFileAsync('curl', [
+      '-s', '-L', '--max-time', '60',
+      '-A', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      ...headerArgs,
+      url,
+    ], { maxBuffer: 10 * 1024 * 1024 });
+    return stdout;
+  }
+}
+
+// --- Node.js native HTTPS POST (avoids all Windows cmd.exe quoting issues) ---
+function nodeHttpPost(urlStr, body, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const url = new URL(urlStr);
+    const bodyStr = JSON.stringify(body);
+    const allHeaders = {
+      'Content-Type': 'application/json',
+      'Content-Length': Buffer.byteLength(bodyStr),
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+      ...headers,
+    };
+    const options = {
+      hostname: url.hostname,
+      port: url.port || (url.protocol === 'https:' ? 443 : 80),
+      path: url.pathname + url.search,
+      method: 'POST',
+      headers: allHeaders,
+    };
+    const transport = url.protocol === 'https:' ? https : http;
+    const req = transport.request(options, (res) => {
+      let data = '';
+      res.on('data', chunk => data += chunk);
+      res.on('end', () => {
+        try { resolve(JSON.parse(data)); }
+        catch (e) { reject(new Error(`Invalid JSON response: ${data.substring(0, 200)}`)); }
+      });
+    });
+    req.on('error', reject);
+    req.setTimeout(30000, () => { req.destroy(); reject(new Error('Request timed out')); });
+    req.write(bodyStr);
+    req.end();
+  });
+}
+
+// --- Direct curl JSON POST (uses Node.js https module, not curl) ---
+async function curlJSONPost(url, body, headers = {}, label = 'curl-post') {
+  console.log(`[${label}] using node https POST`);
+  return nodeHttpPost(url, body, headers);
+}
+
+// --- Generic JSON POST fetcher with curl fallback ---
+async function fetchJSONPost(url, body, headers = {}, label = 'fetch-post') {
+  const bodyStr = JSON.stringify(body);
+  const allHeaders = { 'Content-Type': 'application/json', ...headers };
+  try {
+    const response = await fetchWithRetry(url, {
+      method: 'POST',
+      headers: allHeaders,
+      body: bodyStr,
+    }, { retries: 2, timeout: 20000, label });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return await response.json();
+  } catch (err) {
+    console.log(`[${label}] falling back to curl POST`);
+    return curlJSONPost(url, body, headers, label);
+  }
+}
+
+// --- Platform fetchers ---
+const platformFetchers = {
+  async weibo() {
+    const data = await fetchJSON('https://weibo.com/ajax/side/hotSearch', {
+      'Referer': 'https://weibo.com/',
+    }, 'weibo');
+    const list = data?.data?.realtime || [];
+    return list.map((v, i) => ({
+      title: v.word || v.word_scheme || `热搜${i + 1}`,
+      desc: v.note || v.word_scheme || '',
+      hot: v.num || 0,
+      tag: v.label_name || '',
+      url: `https://s.weibo.com/weibo?q=${encodeURIComponent(v.word || '')}`,
+      mobileUrl: `https://s.weibo.com/weibo?q=${encodeURIComponent(v.word || '')}`,
+    }));
+  },
+
+  async zhihu() {
+    const data = await fetchJSON('https://api.zhihu.com/topstory/hot-lists/total?limit=50', {}, 'zhihu');
+    const list = data?.data || [];
+    return list.map(v => {
+      const target = v.target || {};
+      const questionId = (target.url || '').split('/').pop();
+      return {
+        title: target.title || '',
+        desc: target.excerpt || '',
+        hot: parseFloat((v.detail_text || '0').split(' ')[0]) * 10000,
+        cover: v.children?.[0]?.thumbnail || '',
+        url: `https://www.zhihu.com/question/${questionId}`,
+        mobileUrl: `https://www.zhihu.com/question/${questionId}`,
+      };
+    });
+  },
+
+  async bilibili() {
+    // Use curl directly — Node.js fetch returns empty list due to WBI signature issues
+    const data = await curlJSON('https://api.bilibili.com/x/web-interface/ranking/v2?rid=0&type=all', {
+      'Referer': 'https://www.bilibili.com/',
+      'Origin': 'https://www.bilibili.com',
+    }, 'bilibili');
+    const list = data?.data?.list || [];
+    if (list.length === 0) {
+      console.log('[bilibili] v2 API returned empty, trying old API');
+      const oldData = await curlJSON('https://api.bilibili.com/x/web-interface/ranking?rid=0&type=all&jsonp=jsonp', {
+        'Referer': 'https://www.bilibili.com/ranking/all',
+      }, 'bilibili-old');
+      const oldList = oldData?.data?.list || [];
+      return oldList.map(v => ({
+        title: v.title || '',
+        desc: v.desc || '',
+        hot: v.video_review || v.stat?.view || 0,
+        cover: (v.pic || '').replace('http:', 'https:'),
+        author: v.author || v.owner?.name || '',
+        url: `https://www.bilibili.com/video/${v.bvid}`,
+        mobileUrl: `https://m.bilibili.com/video/${v.bvid}`,
+      }));
+    }
+    return list.map(v => ({
+      title: v.title || '',
+      desc: v.desc || '',
+      hot: v.stat?.view || 0,
+      cover: (v.pic || '').replace('http:', 'https:'),
+      author: v.owner?.name || '',
+      url: v.short_link_v2 || `https://www.bilibili.com/video/${v.bvid}`,
+      mobileUrl: `https://m.bilibili.com/video/${v.bvid}`,
+    }));
+  },
+
+  async baidu() {
+    const html = await fetchHTML('https://top.baidu.com/board?tab=realtime', {
+      'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36',
+    }, 'baidu');
+    const match = html.match(/<!--s-data:(.*?)-->/s);
+    if (!match) return [];
+    const sData = JSON.parse(match[1]);
+    const cards = sData?.data?.cards || sData?.cards || [];
+    const content = cards[0]?.content || [];
+    const items = Array.isArray(content[0]?.content) ? content[0].content : content;
+    return items.map((v, i) => ({
+      title: String(v.word || v.title || ''),
+      desc: String(v.desc || ''),
+      hot: Number(String(v.hotScore || v.hotTag || '0').replace(/[^0-9.]/g, '')) || 0,
+      cover: String(v.img || v.imgInfo?.src || ''),
+      author: String(v.show || ''),
+      tag: (typeof v.hotTag === 'string' && v.hotTag && !/^\d+$/.test(v.hotTag)) ? v.hotTag : '',
+      url: `https://www.baidu.com/s?wd=${encodeURIComponent(String(v.query || v.word || ''))}`,
+      mobileUrl: String(v.rawUrl || v.url || ''),
+    }));
+  },
+
+  async toutiao() {
+    const data = await fetchJSON('https://www.toutiao.com/hot-event/hot-board/?origin=toutiao_pc', {}, 'toutiao');
+    const list = data?.data || [];
+    return list.map(v => ({
+      title: v.Title || '',
+      hot: Number(v.HotValue) || 0,
+      cover: v.Image?.url || '',
+      url: `https://www.toutiao.com/trending/${v.ClusterIdStr}/`,
+      mobileUrl: `https://api.toutiaoapi.com/feoffline/amos_land/new/html/main/index.html?topic_id=${v.ClusterIdStr}`,
+    }));
+  },
+
+  async douyin() {
+    // Use curl directly — Node.js fetch gets "blocked" response
+    const data = await curlJSON(
+      'https://aweme.snssdk.com/aweme/v1/hot/search/list/',
+      { 'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/605.1.15' },
+      'douyin'
+    );
+    const list = data?.data?.word_list || [];
+    if (list.length === 0) {
+      // Fallback: iesdouyin web API
+      const webData = await curlJSON(
+        'https://www.iesdouyin.com/aweme/v1/web/hot/search/list/?device_platform=webapp&aid=6383&channel=channel_pc_web&detail_list=1',
+        {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+          'Referer': 'https://www.douyin.com/',
+        },
+        'douyin-web'
+      );
+      const webList = webData?.data?.word_list || [];
+      return webList.map(v => ({
+        title: v.word || '',
+        hot: v.hot_value || 0,
+        url: `https://www.douyin.com/hot/${v.sentence_id}`,
+        mobileUrl: `https://www.douyin.com/hot/${v.sentence_id}`,
+      }));
+    }
+    return list.map(v => ({
+      title: v.word || '',
+      hot: v.hot_value || 0,
+      url: `https://www.douyin.com/hot/${v.sentence_id}`,
+      mobileUrl: `https://www.douyin.com/hot/${v.sentence_id}`,
+    }));
+  },
+
+  async juejin() {
+    const data = await fetchJSON('https://api.juejin.cn/content_api/v1/content/article_rank?category_id=1&type=hot', {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+    }, 'juejin');
+    const list = data?.data || [];
+    return list.map(v => ({
+      title: v.content?.title || '',
+      hot: v.content_counter?.hot_rank || 0,
+      author: v.author?.name || '',
+      url: `https://juejin.cn/post/${v.content?.content_id}`,
+      mobileUrl: `https://juejin.cn/post/${v.content?.content_id}`,
+    }));
+  },
+
+  async ithome() {
+    const html = await fetchHTML('https://m.ithome.com/rankm/', {
+      'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/605.1.15',
+    }, 'ithome');
+    const $ = cheerio.load(html);
+    const items = [];
+    $('.rank-box .placeholder').each((i, el) => {
+      const $el = $(el);
+      const href = $el.find('a').attr('href') || '';
+      const match = href.match(/[html|live]\/(\d+)\.htm/);
+      const id = match ? match[1] : '';
+      const url = id ? `https://www.ithome.com/0/${id.slice(0, 3)}/${id.slice(3)}.htm` : href;
+      items.push({
+        title: $el.find('.plc-title').text().trim(),
+        hot: parseInt($el.find('.review-num').text().replace(/\D/g, '')) || 0,
+        cover: $el.find('img').attr('data-original') || '',
+        url,
+        mobileUrl: url,
+      });
+    });
+    return items;
+  },
+
+  async sspai() {
+    const data = await fetchJSON('https://sspai.com/api/v1/article/tag/page/get?limit=40&tag=热门文章', {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+    }, 'sspai');
+    const list = data?.data || [];
+    return list.map(v => {
+      let cover = v.banner || '';
+      if (cover && !cover.startsWith('http')) {
+        cover = `https://cdn.sspai.com/${cover}`;
+      }
+      return {
+        title: v.title || '',
+        desc: v.summary || '',
+        hot: v.like_count || 0,
+        cover,
+        author: v.author?.nickname || '',
+        url: `https://sspai.com/post/${v.id}`,
+        mobileUrl: `https://sspai.com/post/${v.id}`,
+      };
+    });
+  },
+
+  async '36kr'() {
+    // Use curl POST directly — Node.js fetch fails and -L redirect caused HTML response
+    const data = await curlJSONPost(
+      'https://gateway.36kr.com/api/mis/nav/home/nav/rank/hot',
+      { partner_id: 'wap', param: { siteId: 1, platformId: 2 }, timestamp: Date.now() },
+      {
+        'Content-Type': 'application/json',
+        'Referer': 'https://www.36kr.com/',
+        'Origin': 'https://www.36kr.com',
+      },
+      '36kr'
+    );
+    const list = data?.data?.hotRankList || [];
+    if (!Array.isArray(list)) return [];
+    return list.map(v => {
+      const item = v.templateMaterial || {};
+      return {
+        title: item.widgetTitle || '',
+        cover: item.widgetImage || '',
+        author: item.authorName || '',
+        hot: item.statCollect || 0,
+        url: `https://www.36kr.com/p/${v.itemId}`,
+        mobileUrl: `https://m.36kr.com/p/${v.itemId}`,
+      };
+    });
+  },
+
+  async huxiu() {
+    // Use curl directly — Node.js fetch unreliable on this machine
+    const data = await curlJSON('https://moment-api.huxiu.com/web-v3/moment/feed?platform=www', {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      'Referer': 'https://www.huxiu.com/moment/',
+    }, 'huxiu');
+    const list = data?.data?.moment_list?.datalist || [];
+    if (!Array.isArray(list)) return [];
+    return list.map(v => {
+      const content = (v.content || '').replace(/<br\s*\/?>/gi, '\n');
+      const lines = content.split('\n').map(s => s.trim()).filter(Boolean);
+      const title = lines[0]?.replace(/。$/, '') || '';
+      const desc = lines.slice(1).join(' ');
+      const momentId = v.object_id;
+      return {
+        title,
+        desc,
+        hot: v.count_info?.agree_num || 0,
+        author: v.user_info?.username || '',
+        url: `https://www.huxiu.com/moment/${momentId}.html`,
+        mobileUrl: `https://m.huxiu.com/moment/${momentId}.html`,
+      };
+    });
+  },
+
+  async thepaper() {
+    // Use JSON API instead of HTML scraping
+    const data = await curlJSON('https://cache.thepaper.cn/contentapi/wwwIndex/rightSidebar', {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+      'Referer': 'https://www.thepaper.cn/',
+    }, 'thepaper');
+    const list = data?.data?.hotNews || data?.data?.list || [];
+    if (!Array.isArray(list)) return [];
+    return list.map(v => ({
+      title: v.name || v.title || '',
+      desc: v.summary || '',
+      hot: v.praiseTimes || v.clickTimes || 0,
+      url: `https://www.thepaper.cn/newsDetail_forward_${v.contId || v.id}`,
+      mobileUrl: `https://m.thepaper.cn/newsDetail_forward_${v.contId || v.id}`,
+    }));
+  },
+};
+
+// --- Hot list routes ---
+
+app.get('/api/hot/platforms', (req, res) => {
+  res.json({ data: PLATFORMS });
+});
+
+app.get('/api/hot/:platform', async (req, res) => {
+  const { platform } = req.params;
+  const refresh = req.query.refresh === 'true';
+  const platformInfo = PLATFORMS.find(p => p.id === platform);
+  if (!platformInfo) {
+    return res.status(404).json({ error: `Unknown platform: ${platform}` });
+  }
+
+  const cacheKey = `hot:${platform}`;
+  if (!refresh) {
+    const cached = getCache(cacheKey);
+    if (cached) return res.json({ ...platformInfo, data: cached, cached: true, lastUpdate: getCacheTs(cacheKey) });
+  }
+
+  try {
+    const fetcher = platformFetchers[platform];
+    if (!fetcher) throw new Error(`No fetcher for platform: ${platform}`);
+    const data = await fetcher();
+    setCache(cacheKey, data, TTL_HOT);
+    console.log(`[hot:${platform}] fetched ${data.length} items`);
+    res.json({ ...platformInfo, data, total: data.length, lastUpdate: Date.now() });
+  } catch (err) {
+    console.error(`[hot:${platform}]`, err.message, err.stack);
+    res.status(500).json({ ...platformInfo, data: [], error: err.message });
+  }
+});
+
+// Fetch all platforms in parallel (top 5 from each)
+app.get('/api/hot', async (req, res) => {
+  const results = {};
+  const errors = [];
+
+  await Promise.allSettled(
+    PLATFORMS.map(async p => {
+      try {
+        const cacheKey = `hot:${p.id}`;
+        let data = getCache(cacheKey);
+        if (!data) {
+          const fetcher = platformFetchers[p.id];
+          if (!fetcher) return;
+          data = await fetcher();
+          setCache(cacheKey, data, TTL_HOT);
+        }
+        results[p.id] = {
+          ...p,
+          data: data.slice(0, 5),
+          total: data.length,
+        };
+      } catch (err) {
+        errors.push({ platform: p.id, error: err.message });
+        results[p.id] = { ...p, data: [], error: err.message };
+      }
+    })
+  );
+
+  console.log(`[hot:all] fetched ${Object.keys(results).length} platforms, ${errors.length} errors`);
+  res.json({ data: results, errors });
+});
+
+app.listen(PORT, () => {
+  console.log(`\n  TrendBoard running at http://localhost:${PORT}\n`);
+  console.log(`  GitHub Trending: /api/trending/repos, /api/trending/developers`);
+  console.log(`  全网热点: /api/hot, /api/hot/:platform\n`);
+  if (!GITHUB_TOKEN) {
+    console.log('  Tip: Set GITHUB_TOKEN env var for higher API rate limits (60 -> 5000/hr)\n');
+  }
+});
