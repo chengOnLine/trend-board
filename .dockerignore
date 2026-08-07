@@ -1,0 +1,22 @@
+# Git
+.git
+.gitignore
+
+# Dependencies
+node_modules
+
+# Logs
+*.log
+npm_install_log*.txt
+
+# Environment / secrets
+.env
+
+# Editor
+.vscode
+.idea
+
+# Docker
+Dockerfile
+docker-compose.yml
+.dockerignore

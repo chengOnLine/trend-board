@@ -1,0 +1,17 @@
+services:
+  trendboard:
+    build: .
+    container_name: trendboard
+    restart: unless-stopped
+    ports:
+      - "3335:3000"
+    environment:
+      - PORT=3000
+      # GitHub 访问令牌（可选）：提升 API 限流，如 GITHUB_TOKEN=ghp_xxx
+      - GITHUB_TOKEN=${GITHUB_TOKEN:-}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
