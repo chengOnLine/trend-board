@@ -538,6 +538,8 @@ async function toggleReadmeTranslation() {
   const btn = document.getElementById('readme-translate-btn');
   const body = document.getElementById('readme-body');
   if (!btn || !body || !currentReadme) return;
+  const prevNote = document.getElementById('readme-translate-note');
+  if (prevNote) prevNote.remove();
   const key = `${currentReadme.owner}/${currentReadme.repo}`;
 
   if (readmeView === 'translated') {
@@ -562,6 +564,7 @@ async function toggleReadmeTranslation() {
     body.innerHTML = renderReadmeMarkdown(translated, currentReadme.owner, currentReadme.repo, currentReadme.branch);
   } catch (err) {
     const note = document.createElement('p');
+    note.id = 'readme-translate-note';
     note.className = 'text-xs text-gh-orange mt-2';
     note.textContent = '翻译失败：' + (err.message || '未知错误');
     btn.after(note);
