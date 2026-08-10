@@ -85,6 +85,14 @@ const api = {
     const r = await fetch(`/api/hot/${platform}${refresh ? '?refresh=true' : ''}`);
     return r.json();
   },
+  async translate(text) {
+    const r = await fetch('/api/translate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    });
+    return r.json();
+  },
 };
 
 // ===== Render: Loading =====
@@ -250,6 +258,10 @@ function renderList() {
 // ===== Detail Panel =====
 let starChart = null;
 
+const translatedReadme = new Map(); // `${owner}/${repo}` -> 译文
+let currentReadme = null;           // { owner, repo, markdown, branch }
+let readmeView = 'original';        // 'original' | 'translated'
+
 async function showDetail(owner, repo) {
   const panel = document.getElementById('detail-panel');
   const overlay = document.getElementById('overlay');
@@ -309,14 +321,23 @@ async function showDetail(owner, repo) {
     const readmeError = readmeRes?.error || null;
     let readmeHtml = '';
     if (readmeData?.markdown) {
-      const rendered = renderReadmeMarkdown(readmeData.markdown, owner, repo, d.defaultBranch || 'main');
+      const branch = d.defaultBranch || 'main';
+      const rendered = renderReadmeMarkdown(readmeData.markdown, owner, repo, branch);
+      currentReadme = { owner, repo, markdown: readmeData.markdown, branch };
+      readmeView = 'original';
+      const translateBtn = readmeData.aiEnabled
+        ? `<button id="readme-translate-btn" onclick="toggleReadmeTranslation()" class="text-xs text-gh-blue hover:underline border border-gh-border rounded-md px-2 py-0.5 hover:bg-gh-hover transition-colors">翻译 README</button>`
+        : '';
       readmeHtml = `
         <div class="mb-5">
           <div class="flex items-center justify-between mb-3">
             <h3 class="text-sm font-medium">README</h3>
-            ${readmeData.htmlUrl ? `<a href="${escapeHtml(readmeData.htmlUrl)}" target="_blank" class="text-xs text-gh-blue hover:underline">View on GitHub</a>` : ''}
+            <div class="flex items-center gap-2">
+              ${translateBtn}
+              ${readmeData.htmlUrl ? `<a href="${escapeHtml(readmeData.htmlUrl)}" target="_blank" class="text-xs text-gh-blue hover:underline">View on GitHub</a>` : ''}
+            </div>
           </div>
-          <div class="readme-body border border-gh-border rounded-lg p-4 bg-gh-bg/60 max-h-[480px] overflow-y-auto">${rendered}</div>
+          <div id="readme-body" class="readme-body border border-gh-border rounded-lg p-4 bg-gh-bg/60 max-h-[480px] overflow-y-auto">${rendered}</div>
         </div>`;
     } else if (readmeError) {
       const rateHint = /rate limit/i.test(readmeError)
@@ -476,6 +497,8 @@ function closeDetail() {
   document.getElementById('detail-panel').classList.add('hidden-panel');
   document.getElementById('overlay').classList.add('hidden');
   if (starChart) { starChart.dispose(); starChart = null; }
+  currentReadme = null;
+  readmeView = 'original';
 }
 window.closeDetail = closeDetail;
 window.showDetail = showDetail;
@@ -510,6 +533,44 @@ function renderReadmeMarkdown(markdown, owner, repo, branch = 'main') {
 
   return html;
 }
+
+async function toggleReadmeTranslation() {
+  const btn = document.getElementById('readme-translate-btn');
+  const body = document.getElementById('readme-body');
+  if (!btn || !body || !currentReadme) return;
+  const key = `${currentReadme.owner}/${currentReadme.repo}`;
+
+  if (readmeView === 'translated') {
+    readmeView = 'original';
+    btn.textContent = '翻译 README';
+    body.innerHTML = renderReadmeMarkdown(currentReadme.markdown, currentReadme.owner, currentReadme.repo, currentReadme.branch);
+    return;
+  }
+
+  btn.disabled = true;
+  btn.textContent = '翻译中…';
+  try {
+    let translated = translatedReadme.get(key);
+    if (!translated) {
+      const res = await api.translate(currentReadme.markdown);
+      if (res?.error) throw new Error(res.error);
+      translated = res.data || '';
+      translatedReadme.set(key, translated);
+    }
+    readmeView = 'translated';
+    btn.textContent = '显示原文';
+    body.innerHTML = renderReadmeMarkdown(translated, currentReadme.owner, currentReadme.repo, currentReadme.branch);
+  } catch (err) {
+    const note = document.createElement('p');
+    note.className = 'text-xs text-gh-orange mt-2';
+    note.textContent = '翻译失败：' + (err.message || '未知错误');
+    btn.after(note);
+    btn.textContent = '翻译 README';
+  } finally {
+    btn.disabled = false;
+  }
+}
+window.toggleReadmeTranslation = toggleReadmeTranslation;
 
 // ===== Section switching =====
 function switchSection(section) {
