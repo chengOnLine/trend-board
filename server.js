@@ -6,6 +6,8 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { execFile, exec } from 'child_process';
 import { promisify } from 'util';
+import { createHash } from 'crypto';
+import { aiConfigured, looksChinese, translateText } from './lib/llm.js';
 import https from 'https';
 import http from 'http';
 
@@ -24,7 +26,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // --- In-memory cache ---
 const cache = new Map();
-const TTL = { trending: 600000, repo: 1800000, starHistory: 3600000, readmeSummary: 1800000, readmeFull: 3600000 };
+const TTL = { trending: 600000, repo: 1800000, starHistory: 3600000, readmeSummary: 1800000, readmeFull: 3600000, translate: 86400000 };
 
 function getCache(key) {
   const item = cache.get(key);
@@ -40,6 +42,45 @@ function getCacheTs(key) {
 
 function setCache(key, data, ttl) {
   cache.set(key, { data, ts: Date.now(), ttl });
+}
+
+// --- 翻译缓存与辅助 ---
+function hashText(text) {
+  return createHash('sha1').update(String(text || '')).digest('hex').slice(0, 16);
+}
+
+function getTranslation(text) {
+  return getCache(`translate:${hashText(text)}`);
+}
+
+function setTranslation(text, translated) {
+  setCache(`translate:${hashText(text)}`, translated, TTL.translate);
+}
+
+async function safeTranslate(text) {
+  if (!text) return null;
+  const cached = getTranslation(text);
+  if (cached != null) return cached;
+  if (looksChinese(text)) return null; // 已中文不调 AI
+  try {
+    const translated = await translateText(text);
+    setTranslation(text, translated);
+    return translated;
+  } catch (err) {
+    console.error(`[translate] ${err.code || 'ERROR'}: ${err.message}`);
+    return null;
+  }
+}
+
+async function mapLimit(items, limit, fn) {
+  let idx = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (idx < items.length) {
+      const i = idx++;
+      try { await fn(items[i], i); } catch (err) { console.error('[mapLimit]', err.message); }
+    }
+  });
+  await Promise.all(workers);
 }
 
 // --- Fetch helpers ---
