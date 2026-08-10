@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import * as cheerio from 'cheerio';
@@ -919,5 +920,10 @@ app.listen(PORT, () => {
   console.log(`  全网热点: /api/hot, /api/hot/:platform\n`);
   if (!GITHUB_TOKEN) {
     console.log('  Tip: Set GITHUB_TOKEN env var for higher API rate limits (60 -> 5000/hr)\n');
+  }
+  if (process.env.AI_BASE_URL && process.env.AI_API_KEY && process.env.AI_MODEL_ID) {
+    console.log('  AI 翻译: 已启用\n');
+  } else {
+    console.log('  Tip: 在 .env 填写 AI_BASE_URL / AI_API_KEY / AI_MODEL_ID 以启用翻译\n');
   }
 });
