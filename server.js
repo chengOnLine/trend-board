@@ -426,9 +426,11 @@ app.get('/api/repo/:owner/:repo/readme', async (req, res) => {
     }
 
     const markdown = Buffer.from(response.content, 'base64').toString('utf8');
+    const summary = summarizeReadme(markdown);
     const payload = mode === 'summary'
       ? {
-          summary: summarizeReadme(markdown),
+          summary,
+          summaryZh: aiConfigured() ? await safeTranslate(summary) : null,
           name: response.name || null,
           path: response.path || null,
           htmlUrl: response.html_url || `https://github.com/${owner}/${repo}#readme`,
@@ -441,6 +443,7 @@ app.get('/api/repo/:owner/:repo/readme', async (req, res) => {
           defaultBranch: response.default_branch || null,
         };
 
+    payload.aiEnabled = aiConfigured();
     setCache(cacheKey, payload, mode === 'summary' ? TTL.readmeSummary : TTL.readmeFull);
     res.json({ data: payload });
   } catch (err) {
