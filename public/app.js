@@ -125,6 +125,8 @@ function repoCard(r) {
         ${fmt(r.starsGained)} ${state.since === 'daily' ? 'today' : state.since === 'weekly' ? 'this week' : 'this month'}
       </span>` : '';
   const rank = `<span class="text-gh-muted text-sm font-mono w-6 inline-block">${r.rank}</span>`;
+  const descTranslated = Boolean(r.descZh);
+  const descText = r.descZh || r.description;
 
   return `
     <div class="repo-card rounded-lg border border-gh-border p-4 mb-3 cursor-pointer transition-colors" onclick="showDetail('${r.owner}','${r.repo}')">
@@ -135,12 +137,16 @@ function repoCard(r) {
             <span class="text-gh-muted text-sm">${escapeHtml(r.owner)} /</span>
             <a class="text-gh-blue font-semibold text-sm hover:underline" onclick="event.stopPropagation();window.open('${r.url}','_blank')">${escapeHtml(r.repo)}</a>
           </div>
-          ${r.description ? `<p class="text-sm text-gh-muted mb-2 line-clamp-2">${escapeHtml(r.description)}</p>` : ''}
-          ${r.readmeSummary
-            ? `<p class="text-xs text-gh-muted/90 mb-3 line-clamp-2 border-l-2 border-gh-border pl-2">${escapeHtml(r.readmeSummary)}</p>`
-            : r.readmeLoading
-              ? `<p class="text-xs text-gh-muted mb-3 animate-pulse">加载 README…</p>`
-              : '<div class="mb-3"></div>'}
+          ${descText
+            ? `<p class="text-sm text-gh-muted mb-2 line-clamp-2"${descTranslated ? ` title="${escapeHtml(r.description)}"` : ''}>${escapeHtml(descText)}${descTranslated ? ' <span class="text-gh-purple text-[10px] align-middle" title="已翻译为中文">中</span>' : ''}</p>`
+            : ''}
+          ${r.readmeSummaryZh
+            ? `<p class="text-xs text-gh-muted/90 mb-3 line-clamp-2 border-l-2 border-gh-border pl-2" title="${escapeHtml(r.readmeSummary)}">${escapeHtml(r.readmeSummaryZh)} <span class="text-gh-purple text-[10px] align-middle" title="已翻译为中文">中</span></p>`
+            : r.readmeSummary
+              ? `<p class="text-xs text-gh-muted/90 mb-3 line-clamp-2 border-l-2 border-gh-border pl-2">${escapeHtml(r.readmeSummary)}</p>`
+              : r.readmeLoading
+                ? `<p class="text-xs text-gh-muted mb-3 animate-pulse">加载 README…</p>`
+                : '<div class="mb-3"></div>'}
           <div class="flex items-center gap-4 flex-wrap">
             ${langBadge}
             <span class="text-xs text-gh-muted flex items-center gap-1">
@@ -707,6 +713,7 @@ async function loadData(refresh) {
       state.repos = (res.data || []).map(r => ({
         ...r,
         readmeSummary: r.readmeSummary || '',
+        readmeSummaryZh: r.readmeSummaryZh || '',
         readmeLoading: false,
       }));
       state.lastUpdate = res.lastUpdate || Date.now();
@@ -752,6 +759,7 @@ async function preloadReadmeSummaries(repos) {
         .then(res => {
           if (res?.data?.summary) {
             r.readmeSummary = res.data.summary;
+            r.readmeSummaryZh = res.data.summaryZh || '';
           } else if (res?.error && /rate limit/i.test(res.error)) {
             readmePreloadStop = true;
           }
