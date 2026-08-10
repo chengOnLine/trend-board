@@ -23,7 +23,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 // --- In-memory cache ---
 const cache = new Map();
-const TTL = { trending: 600000, repo: 1800000, starHistory: 3600000 };
+const TTL = { trending: 600000, repo: 1800000, starHistory: 3600000, readmeSummary: 1800000, readmeFull: 3600000 };
 
 function getCache(key) {
   const item = cache.get(key);
@@ -337,6 +337,73 @@ app.get('/api/repo/:owner/:repo', async (req, res) => {
   } catch (err) {
     console.error('[repo]', err.message, err.stack);
     res.status(500).json({ error: err.name === 'AbortError' ? 'Request to GitHub timed out, please retry' : err.message });
+  }
+});
+
+function summarizeReadme(markdown) {
+  return String(markdown || '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/`[^`]*`/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^>\s?/gm, '')
+    .replace(/[*_~|]+/g, ' ')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&middot;|&bull;|&#183;|&#8226;/gi, '·')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200);
+}
+
+app.get('/api/repo/:owner/:repo/readme', async (req, res) => {
+  try {
+    const { owner, repo } = req.params;
+    const mode = req.query.mode === 'summary' ? 'summary' : 'full';
+    const cacheKey = `readme:${owner}:${repo}:${mode}`;
+    const cached = getCache(cacheKey);
+    if (cached) return res.json({ data: cached, cached: true });
+
+    const response = await githubAPI(`/repos/${owner}/${repo}/readme`);
+    if (!response?.content) {
+      return res.status(404).json({ error: 'README not found' });
+    }
+
+    const markdown = Buffer.from(response.content, 'base64').toString('utf8');
+    const payload = mode === 'summary'
+      ? {
+          summary: summarizeReadme(markdown),
+          name: response.name || null,
+          path: response.path || null,
+          htmlUrl: response.html_url || `https://github.com/${owner}/${repo}#readme`,
+        }
+      : {
+          markdown,
+          name: response.name || null,
+          path: response.path || null,
+          htmlUrl: response.html_url || `https://github.com/${owner}/${repo}#readme`,
+          defaultBranch: response.default_branch || null,
+        };
+
+    setCache(cacheKey, payload, mode === 'summary' ? TTL.readmeSummary : TTL.readmeFull);
+    res.json({ data: payload });
+  } catch (err) {
+    console.error('[readme]', err.message, err.stack);
+    const isNotFound = /404|not found/i.test(err.message);
+    const isRateLimit = /rate limit/i.test(err.message);
+    res.status(isNotFound ? 404 : isRateLimit ? 429 : 500).json({
+      error: isNotFound
+        ? 'README not found'
+        : err.name === 'AbortError'
+          ? 'Request to GitHub timed out, please retry'
+          : err.message,
+    });
   }
 });
 

@@ -73,6 +73,10 @@ const api = {
     const r = await fetch(`/api/repo/${owner}/${repo}/star-history`);
     return r.json();
   },
+  async getReadme(owner, repo, mode = 'full') {
+    const r = await fetch(`/api/repo/${owner}/${repo}/readme?mode=${mode}`);
+    return r.json();
+  },
   async getHotPlatforms() {
     const r = await fetch('/api/hot/platforms');
     return r.json();
@@ -131,7 +135,12 @@ function repoCard(r) {
             <span class="text-gh-muted text-sm">${escapeHtml(r.owner)} /</span>
             <a class="text-gh-blue font-semibold text-sm hover:underline" onclick="event.stopPropagation();window.open('${r.url}','_blank')">${escapeHtml(r.repo)}</a>
           </div>
-          ${r.description ? `<p class="text-sm text-gh-muted mb-3 line-clamp-2">${escapeHtml(r.description)}</p>` : '<div class="mb-3"></div>'}
+          ${r.description ? `<p class="text-sm text-gh-muted mb-2 line-clamp-2">${escapeHtml(r.description)}</p>` : ''}
+          ${r.readmeSummary
+            ? `<p class="text-xs text-gh-muted/90 mb-3 line-clamp-2 border-l-2 border-gh-border pl-2">${escapeHtml(r.readmeSummary)}</p>`
+            : r.readmeLoading
+              ? `<p class="text-xs text-gh-muted mb-3 animate-pulse">加载 README…</p>`
+              : '<div class="mb-3"></div>'}
           <div class="flex items-center gap-4 flex-wrap">
             ${langBadge}
             <span class="text-xs text-gh-muted flex items-center gap-1">
@@ -259,9 +268,10 @@ async function showDetail(owner, repo) {
     </div>`;
 
   try {
-    const [detailRes, historyRes] = await Promise.all([
+    const [detailRes, historyRes, readmeRes] = await Promise.all([
       api.getRepoDetail(owner, repo),
       api.getStarHistory(owner, repo),
+      api.getReadme(owner, repo, 'full').catch(() => ({ error: 'README unavailable' })),
     ]);
 
     if (detailRes.error) throw new Error(detailRes.error);
@@ -288,6 +298,34 @@ async function showDetail(owner, repo) {
 
     const activityLabel = d.activityScore > 70 ? 'Very active' : d.activityScore > 40 ? 'Active' : 'Low activity';
     const activityColor = d.activityScore > 70 ? '#3fb950' : d.activityScore > 40 ? '#d29922' : '#f85149';
+
+    const readmeData = readmeRes?.data || null;
+    const readmeError = readmeRes?.error || null;
+    let readmeHtml = '';
+    if (readmeData?.markdown) {
+      const rendered = renderReadmeMarkdown(readmeData.markdown, owner, repo, d.defaultBranch || 'main');
+      readmeHtml = `
+        <div class="mb-5">
+          <div class="flex items-center justify-between mb-3">
+            <h3 class="text-sm font-medium">README</h3>
+            ${readmeData.htmlUrl ? `<a href="${escapeHtml(readmeData.htmlUrl)}" target="_blank" class="text-xs text-gh-blue hover:underline">View on GitHub</a>` : ''}
+          </div>
+          <div class="readme-body border border-gh-border rounded-lg p-4 bg-gh-bg/60 max-h-[480px] overflow-y-auto">${rendered}</div>
+        </div>`;
+    } else if (readmeError) {
+      const rateHint = /rate limit/i.test(readmeError)
+        ? '<p class="text-xs text-gh-muted mt-1">Set <code class="bg-gh-bg px-1 rounded">GITHUB_TOKEN</code> for higher API limits</p>'
+        : '';
+      readmeHtml = `
+        <div class="mb-5">
+          <h3 class="text-sm font-medium mb-2">README</h3>
+          <div class="text-sm text-gh-muted border border-gh-border rounded-lg p-3">
+            README 不可用：${escapeHtml(readmeError)}
+            ${rateHint}
+            <a href="https://github.com/${owner}/${repo}#readme" target="_blank" class="block mt-2 text-gh-blue hover:underline text-xs">Open README on GitHub</a>
+          </div>
+        </div>`;
+    }
 
     content.innerHTML = `
       <div class="p-5">
@@ -329,6 +367,8 @@ async function showDetail(owner, repo) {
         </div>
 
         ${d.homepage ? `<a href="${d.homepage}" target="_blank" class="inline-block text-sm text-gh-blue hover:underline mb-4">${escapeHtml(d.homepage)}</a>` : ''}
+
+        ${readmeHtml}
 
         <div class="mb-4">
           <h3 class="text-sm font-medium mb-3">Star history</h3>
@@ -433,6 +473,37 @@ function closeDetail() {
 }
 window.closeDetail = closeDetail;
 window.showDetail = showDetail;
+
+function renderReadmeMarkdown(markdown, owner, repo, branch = 'main') {
+  if (!markdown) return '';
+  if (typeof marked === 'undefined' || typeof marked.parse !== 'function') {
+    return `<pre class="whitespace-pre-wrap text-xs">${escapeHtml(markdown)}</pre>`;
+  }
+
+  let html = marked.parse(markdown, { gfm: true, breaks: false });
+
+  // Basic XSS hardening for third-party README HTML.
+  html = html
+    // Drop executable/embedding tags entirely (with content for script).
+    .replace(/<script[\s\S]*?<\/script\s*>/gi, '')
+    .replace(/<\/?(iframe|object|embed|form|input|button|svg|math)\b[^>]*>/gi, '')
+    // Strip event handler attributes.
+    .replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
+    // Neutralize javascript:/vbscript: URLs (consume the full quoted value).
+    .replace(/\s(?:href|src)\s*=\s*["'](?:javascript|vbscript):[^"']*["']/gi, ' href="#" ');
+
+  // Rewrite relative image srcs to raw.githubusercontent.com (skip absolute/data/protocol-relative).
+  const base = `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/`;
+  html = html.replace(/<img src="([^"]+)"/gi, (m, src) => {
+    if (/^(https?:|data:|\/\/)/i.test(src)) return m;
+    return `<img src="${base}${src.replace(/^\.?\//, '')}"`;
+  });
+
+  // Open every link in a new tab.
+  html = html.replace(/<a href=/gi, '<a target="_blank" rel="noopener noreferrer" href=');
+
+  return html;
+}
 
 // ===== Section switching =====
 function switchSection(section) {
@@ -633,7 +704,11 @@ async function loadData(refresh) {
     } else {
       const res = await api.getRepos(state.since, state.language, refresh);
       if (res.error) throw new Error(res.error);
-      state.repos = res.data || [];
+      state.repos = (res.data || []).map(r => ({
+        ...r,
+        readmeSummary: r.readmeSummary || '',
+        readmeLoading: false,
+      }));
       state.lastUpdate = res.lastUpdate || Date.now();
     }
   } catch (err) {
@@ -649,6 +724,51 @@ async function loadData(refresh) {
   setRefreshIcon(false);
   renderList();
   renderUpdateTime();
+
+  if (state.tab !== 'developers' && state.repos.length) {
+    preloadReadmeSummaries(state.repos);
+  }
+}
+
+const readmeSummaryInflight = new Map();
+let readmePreloadStop = false;
+
+async function preloadReadmeSummaries(repos) {
+  readmePreloadStop = false;
+  const queue = repos.filter(r => r.owner && r.repo && !r.readmeSummary);
+  const concurrency = 5;
+
+  const worker = async () => {
+    while (queue.length && !readmePreloadStop) {
+      const r = queue.shift();
+      if (!r) break;
+      const key = `${r.owner}/${r.repo}`;
+      if (readmeSummaryInflight.has(key)) continue;
+
+      r.readmeLoading = true;
+      renderList();
+
+      const task = api.getReadme(r.owner, r.repo, 'summary')
+        .then(res => {
+          if (res?.data?.summary) {
+            r.readmeSummary = res.data.summary;
+          } else if (res?.error && /rate limit/i.test(res.error)) {
+            readmePreloadStop = true;
+          }
+        })
+        .catch(() => { /* silent for list */ })
+        .finally(() => {
+          r.readmeLoading = false;
+          readmeSummaryInflight.delete(key);
+          renderList();
+        });
+
+      readmeSummaryInflight.set(key, task);
+      await task;
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
 }
 
 // ===== Refresh & Update Time =====
