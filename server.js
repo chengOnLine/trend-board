@@ -7,7 +7,7 @@ import { fileURLToPath } from 'url';
 import { execFile, exec } from 'child_process';
 import { promisify } from 'util';
 import { createHash } from 'crypto';
-import { aiConfigured, looksChinese, translateText } from './lib/llm.js';
+import { aiConfigured, chunkText, looksChinese, translateText } from './lib/llm.js';
 import https from 'https';
 import http from 'http';
 
@@ -23,6 +23,7 @@ const GITHUB_TOKEN = process.env.GITHUB_TOKEN || '';
 
 app.use(cors());
 app.use(express.static(path.join(__dirname, 'public')));
+app.use(express.json({ limit: '2mb' }));
 
 // --- In-memory cache ---
 const cache = new Map();
@@ -446,6 +447,33 @@ app.get('/api/repo/:owner/:repo/readme', async (req, res) => {
           ? 'Request to GitHub timed out, please retry'
           : err.message,
     });
+  }
+});
+
+app.post('/api/translate', async (req, res) => {
+  try {
+    if (!aiConfigured()) {
+      return res.status(503).json({ code: 'AI_NOT_CONFIGURED', error: 'AI 未配置：请在 .env 中填写 AI_BASE_URL / AI_API_KEY / AI_MODEL_ID' });
+    }
+    const text = String(req.body?.text || '').trim();
+    if (!text) return res.status(400).json({ error: 'text 不能为空' });
+    if (text.length > 60000) return res.status(400).json({ error: 'text 过长（上限 60000 字符）' });
+
+    const cached = getTranslation(text);
+    if (cached != null) return res.json({ data: cached, cached: true });
+
+    const chunks = chunkText(text);
+    const translatedChunks = [];
+    for (const chunk of chunks) {
+      const t = await safeTranslate(chunk);
+      translatedChunks.push(t != null ? t : chunk); // 单块失败留原文
+    }
+    const translated = translatedChunks.join('\n');
+    setTranslation(text, translated);
+    res.json({ data: translated });
+  } catch (err) {
+    console.error('[translate]', err.message);
+    res.status(500).json({ error: err.message });
   }
 });
 
