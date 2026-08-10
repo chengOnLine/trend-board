@@ -268,13 +268,20 @@ app.get('/api/trending/repos', async (req, res) => {
     const cacheKey = `repos:${since}:${language}`;
     if (!refresh) {
       const cached = getCache(cacheKey);
-      if (cached) return res.json({ data: cached, cached: true, lastUpdate: getCacheTs(cacheKey) });
+      if (cached) return res.json({ data: cached, cached: true, lastUpdate: getCacheTs(cacheKey), aiEnabled: aiConfigured() });
     }
 
     const html = await fetchTrendingHTML(since, language, false);
     const repos = parseRepos(html);
+
+    if (aiConfigured()) {
+      await mapLimit(repos, 5, async r => {
+        if (r.description) r.descZh = await safeTranslate(r.description);
+      });
+    }
+
     setCache(cacheKey, repos, TTL.trending);
-    res.json({ data: repos, lastUpdate: Date.now() });
+    res.json({ data: repos, aiEnabled: aiConfigured(), lastUpdate: Date.now() });
   } catch (err) {
     console.error('[repos]', err.message, err.stack);
     res.status(500).json({ error: err.name === 'AbortError' ? 'Request to GitHub timed out, please retry' : err.message });
