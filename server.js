@@ -416,7 +416,7 @@ function summarizeReadme(markdown) {
 
 function chineseReadmeRank(name) {
   const n = String(name || '').toLowerCase();
-  if (!/^readme\b/i.test(n)) return -1;                        // 不是 README 文件
+  if (!/^readme(?=[._-]|$)/i.test(n)) return -1;                // 不是 README 文件
   if (/中文|简体|zh[._-]?cn|zh[._-]?hans/.test(n)) return 0;    // 最优先
   if (/zh/.test(n)) return 1;
   if (/cn/.test(n)) return 2;
