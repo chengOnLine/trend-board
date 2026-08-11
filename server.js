@@ -275,7 +275,7 @@ app.get('/api/trending/repos', async (req, res) => {
     const repos = parseRepos(html);
 
     if (aiConfigured()) {
-      await mapLimit(repos, 5, async r => {
+      await mapLimit(repos, 2, async r => {
         if (r.description) r.descZh = await safeTranslate(r.description);
       });
     }
