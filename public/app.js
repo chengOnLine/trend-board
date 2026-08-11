@@ -259,8 +259,8 @@ function renderList() {
 let starChart = null;
 
 const translatedReadme = new Map(); // `${owner}/${repo}` -> 译文
-let currentReadme = null;           // { owner, repo, markdown, branch }
-let readmeView = 'original';        // 'original' | 'translated'
+let currentReadme = null;           // { owner, repo, markdown, markdownZh, branch, isChinese }
+let readmeView = 'original';        // 'original' | 'translated' | 'zh' | 'en'
 
 async function showDetail(owner, repo) {
   const panel = document.getElementById('detail-panel');
@@ -322,12 +322,16 @@ async function showDetail(owner, repo) {
     let readmeHtml = '';
     if (readmeData?.markdown) {
       const branch = d.defaultBranch || 'main';
-      const rendered = renderReadmeMarkdown(readmeData.markdown, owner, repo, branch);
-      currentReadme = { owner, repo, markdown: readmeData.markdown, branch };
-      readmeView = 'original';
-      const translateBtn = readmeData.aiEnabled
-        ? `<button id="readme-translate-btn" onclick="toggleReadmeTranslation()" class="text-xs text-gh-blue hover:underline border border-gh-border rounded-md px-2 py-0.5 hover:bg-gh-hover transition-colors">翻译 README</button>`
-        : '';
+      const isChinese = Boolean(readmeData.isChinese);
+      const initialMarkdown = isChinese ? (readmeData.markdownZh || readmeData.markdown) : readmeData.markdown;
+      const rendered = renderReadmeMarkdown(initialMarkdown, owner, repo, branch);
+      currentReadme = { owner, repo, markdown: readmeData.markdown, markdownZh: readmeData.markdownZh || null, branch, isChinese };
+      readmeView = isChinese ? 'zh' : 'original';
+      const translateBtn = isChinese
+        ? `<button id="readme-translate-btn" onclick="toggleReadmeTranslation()" class="text-xs text-gh-blue hover:underline border border-gh-border rounded-md px-2 py-0.5 hover:bg-gh-hover transition-colors">English 原文</button>`
+        : readmeData.aiEnabled
+          ? `<button id="readme-translate-btn" onclick="toggleReadmeTranslation()" class="text-xs text-gh-blue hover:underline border border-gh-border rounded-md px-2 py-0.5 hover:bg-gh-hover transition-colors">翻译 README</button>`
+          : '';
       readmeHtml = `
         <div class="mb-5">
           <div class="flex items-center justify-between mb-3">
@@ -540,6 +544,21 @@ async function toggleReadmeTranslation() {
   if (!btn || !body || !currentReadme) return;
   const prevNote = document.getElementById('readme-translate-note');
   if (prevNote) prevNote.remove();
+
+  // 已有中文 README：在中文版 / English 原文之间纯切换，不走 AI
+  if (currentReadme.isChinese) {
+    if (readmeView === 'zh') {
+      readmeView = 'en';
+      btn.textContent = '中文版';
+      body.innerHTML = renderReadmeMarkdown(currentReadme.markdown, currentReadme.owner, currentReadme.repo, currentReadme.branch);
+    } else {
+      readmeView = 'zh';
+      btn.textContent = 'English 原文';
+      body.innerHTML = renderReadmeMarkdown(currentReadme.markdownZh, currentReadme.owner, currentReadme.repo, currentReadme.branch);
+    }
+    return;
+  }
+
   const key = `${currentReadme.owner}/${currentReadme.repo}`;
 
   if (readmeView === 'translated') {
