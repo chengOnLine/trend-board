@@ -416,7 +416,7 @@ function summarizeReadme(markdown) {
 
 function chineseReadmeRank(name) {
   const n = String(name || '').toLowerCase();
-  if (!/^readme(?=[._-]|$)/i.test(n)) return -1;                // 不是 README 文件
+  if (!/^readme(?=\W|_|$)/i.test(n)) return -1;                 // 不是 README 文件
   if (/中文|简体|zh[._-]?cn|zh[._-]?hans/.test(n)) return 0;    // 最优先
   if (/zh/.test(n)) return 1;
   if (/cn/.test(n)) return 2;
@@ -464,9 +464,11 @@ app.get('/api/repo/:owner/:repo/readme', async (req, res) => {
     }
 
     const zh = await findChineseReadme(owner, repo, response?.name || '');
-    const isChinese = Boolean(zh);
+    const defaultIsChinese = chineseReadmeRank(response?.name) >= 0; // 默认 README 自身就是中文命名
+    const isChinese = Boolean(zh) || defaultIsChinese;
     const markdown = Buffer.from(response.content, 'base64').toString('utf8');
-    const summary = summarizeReadme(isChinese ? zh.markdown : markdown);
+    const zhMarkdown = zh ? zh.markdown : (defaultIsChinese ? markdown : null);
+    const summary = summarizeReadme(isChinese ? zhMarkdown : markdown);
     const payload = mode === 'summary'
       ? {
           summary,
@@ -478,7 +480,7 @@ app.get('/api/repo/:owner/:repo/readme', async (req, res) => {
         }
       : {
           markdown,
-          markdownZh: isChinese ? zh.markdown : null,
+          markdownZh: zhMarkdown,
           isChinese,
           name: response.name || null,
           path: response.path || null,
