@@ -412,6 +412,44 @@ function summarizeReadme(markdown) {
     .slice(0, 200);
 }
 
+// --- 中文 README 检测 ---
+
+function chineseReadmeRank(name) {
+  const n = String(name || '').toLowerCase();
+  if (!/^readme\b/i.test(n)) return -1;                        // 不是 README 文件
+  if (/中文|简体|zh[._-]?cn|zh[._-]?hans/.test(n)) return 0;    // 最优先
+  if (/zh/.test(n)) return 1;
+  if (/cn/.test(n)) return 2;
+  if (/chinese/.test(n)) return 3;
+  return -1;
+}
+
+async function findChineseReadme(owner, repo, excludeName = '') {
+  let entries;
+  try {
+    entries = await githubAPI(`/repos/${owner}/${repo}/contents/`);
+  } catch {
+    return null; // 列取失败 → 视为无中文版
+  }
+  if (!Array.isArray(entries)) return null;
+  const zhEntry = entries
+    .filter((e) => e.type === 'file')
+    .map((e) => ({ e, rank: chineseReadmeRank(e.name) }))
+    .filter((x) => x.rank >= 0 && x.e.name !== excludeName)
+    .sort((a, b) => a.rank - b.rank)[0];
+  if (!zhEntry) return null;
+  try {
+    const file = await githubAPI(`/repos/${owner}/${repo}/contents/${encodeURIComponent(zhEntry.e.name)}`);
+    if (!file?.content) return null;
+    return {
+      name: file.name,
+      markdown: Buffer.from(file.content, 'base64').toString('utf8'),
+    };
+  } catch {
+    return null;
+  }
+}
+
 app.get('/api/repo/:owner/:repo/readme', async (req, res) => {
   try {
     const { owner, repo } = req.params;
@@ -425,18 +463,23 @@ app.get('/api/repo/:owner/:repo/readme', async (req, res) => {
       return res.status(404).json({ error: 'README not found' });
     }
 
+    const zh = await findChineseReadme(owner, repo, response?.name || '');
+    const isChinese = Boolean(zh);
     const markdown = Buffer.from(response.content, 'base64').toString('utf8');
-    const summary = summarizeReadme(markdown);
+    const summary = summarizeReadme(isChinese ? zh.markdown : markdown);
     const payload = mode === 'summary'
       ? {
           summary,
-          summaryZh: aiConfigured() ? await safeTranslate(summary) : null,
+          summaryZh: isChinese ? null : (aiConfigured() ? await safeTranslate(summary) : null),
+          isChinese,
           name: response.name || null,
           path: response.path || null,
           htmlUrl: response.html_url || `https://github.com/${owner}/${repo}#readme`,
         }
       : {
           markdown,
+          markdownZh: isChinese ? zh.markdown : null,
+          isChinese,
           name: response.name || null,
           path: response.path || null,
           htmlUrl: response.html_url || `https://github.com/${owner}/${repo}#readme`,
