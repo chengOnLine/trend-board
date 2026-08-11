@@ -817,11 +817,13 @@ async function loadData(refresh) {
 
   if (state.tab !== 'developers' && state.repos.length) {
     preloadReadmeSummaries(state.repos);
+    autoFetchDescZh();
   }
 }
 
 const readmeSummaryInflight = new Map();
 let readmePreloadStop = false;
+let descZhPollTimer = null;
 
 async function preloadReadmeSummaries(repos) {
   readmePreloadStop = false;
@@ -860,6 +862,46 @@ async function preloadReadmeSummaries(repos) {
   };
 
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
+}
+
+// 后台翻译已从请求路径移出：加载后轮询（缓存命中，瞬时）补拉 descZh，中文描述自动出现
+function autoFetchDescZh() {
+  clearInterval(descZhPollTimer);
+  descZhPollTimer = null;
+  if (state.tab === 'developers') return;
+  if (!state.repos.some(r => r.description && !r.descZh)) return; // 没有待翻译描述
+  const since = state.since, language = state.language;
+  let attempts = 0;
+  descZhPollTimer = setInterval(async () => {
+    if (state.tab === 'developers' || state.since !== since || state.language !== language) {
+      clearInterval(descZhPollTimer);
+      descZhPollTimer = null;
+      return;
+    }
+    attempts++;
+    try {
+      const res = await api.getRepos(since, language, false); // 缓存命中，瞬时返回
+      if (res.data && res.data.length) {
+        const zhByKey = new Map(res.data.map(r => [`${r.owner}/${r.repo}`, r.descZh || '']));
+        let changed = false;
+        for (const r of state.repos) {
+          const zh = zhByKey.get(`${r.owner}/${r.repo}`);
+          if (zh && !r.descZh) { r.descZh = zh; changed = true; }
+        }
+        if (changed) renderList();
+      }
+      const stillMissing = state.repos.filter(r => r.description && !r.descZh);
+      if (!stillMissing.length || attempts >= 6) {
+        clearInterval(descZhPollTimer);
+        descZhPollTimer = null;
+      }
+    } catch {
+      if (attempts >= 6) {
+        clearInterval(descZhPollTimer);
+        descZhPollTimer = null;
+      }
+    }
+  }, 5000);
 }
 
 // ===== Refresh & Update Time =====

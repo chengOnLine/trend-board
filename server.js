@@ -274,14 +274,15 @@ app.get('/api/trending/repos', async (req, res) => {
     const html = await fetchTrendingHTML(since, language, false);
     const repos = parseRepos(html);
 
-    if (aiConfigured()) {
-      await mapLimit(repos, 2, async r => {
-        if (r.description) r.descZh = await safeTranslate(r.description);
-      });
-    }
-
     setCache(cacheKey, repos, TTL.trending);
     res.json({ data: repos, aiEnabled: aiConfigured(), lastUpdate: Date.now() });
+
+    // 后台翻译描述，不阻塞响应。repos 与缓存同引用：翻译逐条完成后写入缓存，前端轮询即可取到 descZh。
+    if (aiConfigured()) {
+      mapLimit(repos, 2, async r => {
+        if (r.description) r.descZh = await safeTranslate(r.description);
+      }).catch((err) => console.error('[repos-translate]', err.message));
+    }
   } catch (err) {
     console.error('[repos]', err.message, err.stack);
     res.status(500).json({ error: err.name === 'AbortError' ? 'Request to GitHub timed out, please retry' : err.message });
